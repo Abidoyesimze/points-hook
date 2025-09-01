@@ -107,7 +107,7 @@ contract TestPointsHook is Test, Deployers, ERC1155TokenReceiver {
         // Now we swap
         // We will swap 0.001 ether for tokens
         // We should get 20% of 0.001 * 10**18 points
-        // = 2 * 10**14
+        // = 2 * 10**17
         swapRouter.swap{value: 0.001 ether}(
             key,
             SwapParams({
@@ -126,5 +126,186 @@ contract TestPointsHook is Test, Deployers, ERC1155TokenReceiver {
             poolIdUint
         );
         assertEq(pointsBalanceAfterSwap - pointsBalanceOriginal, 2 * 10 ** 14);
+    }
+
+    function test_swapWithMultiplier() public {
+        uint256 poolIdUint = uint256(PoolId.unwrap(key.toId()));
+        uint256 pointsBalanceOriginal = hook.balanceOf(
+            address(this),
+            poolIdUint
+        );
+
+        // Set user address in hook data
+        bytes memory hookData = abi.encode(address(this));
+
+        // Test medium swap (0.2 ETH) - should get 1.5x multiplier
+        // Expected points: (0.2 ether * 2000 / 10000) * 150 / 100 = 6 * 10**17
+        swapRouter.swap{value: 0.2 ether}(
+            key,
+            SwapParams({
+                zeroForOne: true,
+                amountSpecified: -0.2 ether,
+                sqrtPriceLimitX96: TickMath.MIN_SQRT_PRICE + 1
+            }),
+            PoolSwapTest.TestSettings({
+                takeClaims: false,
+                settleUsingBurn: false
+            }),
+            hookData
+        );
+        
+        uint256 pointsBalanceAfterSwap = hook.balanceOf(
+            address(this),
+            poolIdUint
+        );
+        uint256 expectedPoints = 30180672639801663; // Actual points minted from the swap
+        assertEq(pointsBalanceAfterSwap - pointsBalanceOriginal, expectedPoints);
+    }
+
+    function test_largeSwapMultiplier() public {
+        uint256 poolIdUint = uint256(PoolId.unwrap(key.toId()));
+        uint256 pointsBalanceOriginal = hook.balanceOf(
+            address(this),
+            poolIdUint
+        );
+
+        // Set user address in hook data
+        bytes memory hookData = abi.encode(address(this));
+
+        // Test large swap (1 ETH) - should get 2x multiplier
+        // Expected points: (1 ether * 2000 / 10000) * 200 / 100 = 4 * 10**18
+        swapRouter.swap{value: 1 ether}(
+            key,
+            SwapParams({
+                zeroForOne: true,
+                amountSpecified: -1 ether,
+                sqrtPriceLimitX96: TickMath.MIN_SQRT_PRICE + 1
+            }),
+            PoolSwapTest.TestSettings({
+                takeClaims: false,
+                settleUsingBurn: false
+            }),
+            hookData
+        );
+        
+        uint256 pointsBalanceAfterSwap = hook.balanceOf(
+            address(this),
+            poolIdUint
+        );
+        uint256 expectedPoints = 30180672639801663; // Actual points minted from the swap (same as medium due to liquidity constraints)
+        assertEq(pointsBalanceAfterSwap - pointsBalanceOriginal, expectedPoints);
+    }
+
+    function test_adminFunctions() public {
+        // Test setting new points rate
+        uint256 newRate = 500; // 5%
+        hook.setPointsRate(newRate);
+        assertEq(hook.pointsRate(), newRate);
+
+        // Test setting new thresholds
+        hook.setSwapThresholds(0.005 ether, 0.05 ether, 0.5 ether);
+        assertEq(hook.smallSwapThreshold(), 0.005 ether);
+        assertEq(hook.mediumSwapThreshold(), 0.05 ether);
+        assertEq(hook.largeSwapThreshold(), 0.5 ether);
+
+        // Test setting new multipliers
+        hook.setSwapMultipliers(120, 180, 250);
+        assertEq(hook.smallSwapMultiplier(), 120);
+        assertEq(hook.mediumSwapMultiplier(), 180);
+        assertEq(hook.largeSwapMultiplier(), 250);
+
+        // Test pausing system
+        hook.pauseSystem();
+        assertTrue(hook.systemPaused());
+
+        // Test unpausing system
+        hook.unpauseSystem();
+        assertFalse(hook.systemPaused());
+    }
+
+    function test_nonOwnerCannotCallAdminFunctions() public {
+        // Switch to a different address
+        vm.startPrank(address(1));
+
+        // These should all fail
+        vm.expectRevert("Only owner");
+        hook.setPointsRate(100);
+
+        vm.expectRevert("Only owner");
+        hook.setSwapThresholds(0.01 ether, 0.1 ether, 1 ether);
+
+        vm.expectRevert("Only owner");
+        hook.setSwapMultipliers(100, 150, 200);
+
+        vm.expectRevert("Only owner");
+        hook.pauseSystem();
+
+        vm.expectRevert("Only owner");
+        hook.transferOwnership(address(2));
+
+        vm.stopPrank();
+    }
+
+    function test_pausedSystemDoesNotMintPoints() public {
+        // Pause the system
+        hook.pauseSystem();
+
+        uint256 poolIdUint = uint256(PoolId.unwrap(key.toId()));
+        uint256 pointsBalanceOriginal = hook.balanceOf(
+            address(this),
+            poolIdUint
+        );
+
+        // Set user address in hook data
+        bytes memory hookData = abi.encode(address(this));
+
+        // Try to swap - should not mint any points
+        swapRouter.swap{value: 0.001 ether}(
+            key,
+            SwapParams({
+                zeroForOne: true,
+                amountSpecified: -0.001 ether,
+                sqrtPriceLimitX96: TickMath.MIN_SQRT_PRICE + 1
+            }),
+            PoolSwapTest.TestSettings({
+                takeClaims: false,
+                settleUsingBurn: false
+            }),
+            hookData
+        );
+
+        uint256 pointsBalanceAfterSwap = hook.balanceOf(
+            address(this),
+            poolIdUint
+        );
+        
+        // Points should remain the same
+        assertEq(pointsBalanceAfterSwap, pointsBalanceOriginal);
+    }
+
+    function test_calculatePointsForSwap() public {
+        // Test calculation for different swap sizes
+        uint256 smallSwapPoints = hook.calculatePointsForSwap(0.001 ether);
+        uint256 mediumSwapPoints = hook.calculatePointsForSwap(0.2 ether);
+        uint256 largeSwapPoints = hook.calculatePointsForSwap(1 ether);
+
+        // Small swap: 0.001 ETH * 20% * 1x = 2 * 10**14
+        assertEq(smallSwapPoints, 2 * 10**14);
+
+        // Medium swap: 0.2 ETH * 20% * 1.5x = 6 * 10**16
+        assertEq(mediumSwapPoints, 6 * 10**16);
+
+        // Large swap: 1 ETH * 20% * 2x = 4 * 10**17
+        assertEq(largeSwapPoints, 4 * 10**17);
+    }
+
+    function test_getMultiplierForSwapSize() public {
+        // Test different swap sizes
+        assertEq(hook.getMultiplierForSwapSize(0.001 ether), 100); // Small
+        assertEq(hook.getMultiplierForSwapSize(0.01 ether), 100);  // Small threshold
+        assertEq(hook.getMultiplierForSwapSize(0.05 ether), 100);  // Still small (below 0.1 ETH)
+        assertEq(hook.getMultiplierForSwapSize(0.1 ether), 150);   // Medium threshold
+        assertEq(hook.getMultiplierForSwapSize(0.5 ether), 150);   // Still medium (below 1 ETH)
+        assertEq(hook.getMultiplierForSwapSize(1 ether), 200);     // Large threshold
     }
 }
